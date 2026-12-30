@@ -76,8 +76,8 @@ DNS 返回回环地址；报告记录 1 个事件，清单与报告签名均验�
 
 ```text
 $ .venv/bin/python examples/presentation-demo.py
-Request: [127.0.0.1:63137] (udp) / 'ci-runner-07-91.corp.local.' (A)
-Reply: [127.0.0.1:63137] (udp) / 'ci-runner-07-91.corp.local.' (A) / RRs: A
+Request: [127.0.0.1:54100] (udp) / 'secrets-broker-16.corp.local.' (A)
+Reply: [127.0.0.1:54100] (udp) / 'secrets-broker-16.corp.local.' (A) / RRs: A
 {
   "dns_answer": "127.0.0.1",
   "verdict": "TRIPPED",

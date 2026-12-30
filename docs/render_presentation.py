@@ -237,7 +237,7 @@ def render(repo):
             )
             # Ordered operation, with observed result held in a stable footer.
             steps = facts["process"]["steps"]
-            h = 220 + len(steps) * 155 if mobile else 465
+            h = 220 + len(steps) * 155 + 25 if mobile else 465
             b = txt(28 if mobile else 44, 44, "PROCESS / FROM INPUT TO RESULT", 13, "muted") + para(
                 28 if mobile else 44,
                 84,
@@ -253,7 +253,7 @@ def render(repo):
                     if i < len(steps) - 1:
                         b += line(f"M200 {y + 122}V{y + 155}")
                     b += card(28, y, 344, f"{i + 1:02}  " + s["title"], s["detail"])
-                b += para(28, h - 65, facts["process"]["result"], 344, 18, "highlight", 2)
+                b += para(28, h - 90, facts["process"]["result"], 344, 18, "highlight", 3)
             else:
                 cw = (912 - (len(steps) - 1) * 24) / len(steps)
                 for i, s in enumerate(steps):
@@ -261,7 +261,7 @@ def render(repo):
                     if i < len(steps) - 1:
                         b += line(f"M{x + cw} 237H{x + cw + 24}")
                     b += card(x, 176, cw, f"{i + 1:02}  " + s["title"], s["detail"])
-                b += para(44, 379, facts["process"]["result"], 900, 20, "highlight", 2)
+                b += para(44, 379, facts["process"]["result"], 900, 20, "highlight", 3)
             save(
                 "process",
                 w,

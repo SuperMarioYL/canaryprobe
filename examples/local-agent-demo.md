@@ -3,7 +3,7 @@
 This is the whole pitch in one screenshot: plant a decoy, arm the sensors, let a
 **coding agent** run against a local model endpoint, and watch the moment its
 binary resolves or connects a host it had no business knowing about — a red
-`TRIPPED` alarm and an immutable audit line.
+`TRIPPED` alarm and an append-only audit line.
 
 You do **not** need a real closed-source agent to see the catch. Step 4 shows the
 one-command simulator (`canaryprobe simulate-trip`) that stands in for the agent;
@@ -114,7 +114,7 @@ Back in the `watch` terminal, a red panel fires **instantly**:
 ╰─ a coding agent probed a host it had no busin ─╯
 ```
 
-and one immutable JSONL line lands in `audit.jsonl`:
+and one append-only JSONL line lands in `audit.jsonl`:
 
 ```json
 {"decoy_id":"dcy_ab12cd34","observed_value":"internal-prod-db-42.corp.local","sensor":"dns","src":"127.0.0.1:60809","ts":"2026-07-03T11:22:35.467097+00:00","verdict":"TRIPPED"}
