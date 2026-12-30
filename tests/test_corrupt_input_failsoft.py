@@ -444,3 +444,140 @@ def test_report_cli_undecodable_signing_key_exits_guided_not_traceback(tmp_path)
     assert "Traceback" not in out
     assert key_path.read_bytes() == b"\xff\xfe\xff"  # not re-minted
 
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — torn-tail append boundary (fix-audit-torn-tail-append)
+# ---------------------------------------------------------------------------
+#
+# A crash / disk-full can leave the last audit line without a trailing newline.
+# Appending straight onto that fragment merged the next real TRIPPED record into
+# one unparseable physical line, so read() yielded 0 events and the new trip was
+# irreversibly lost (report then signed CLEAN with only a generic corrupt-line
+# warning). append() now terminates a torn tail before writing the new event.
+
+TORN_AUDIT_LINE = (
+    '{"decoy_id":"dcy_old","sensor":"dns","observed_value":"h.corp.local",'
+    '"src":"127.0.0.1:5555","ts":"2026-01-01T00:00:00+00:00","verdict":"TRI'
+)
+
+
+def test_append_after_torn_final_line_records_new_event(tmp_path):
+    """Appending after a torn final line (no trailing newline) must keep the
+    torn fragment on its own corrupt line and record the new event."""
+    path = tmp_path / "audit.jsonl"
+    path.write_text(TORN_AUDIT_LINE, encoding="utf-8")
+    log = AuditLog(path)
+
+    log.append(_event(decoy_id="dcy_new"))
+
+    assert [e.decoy_id for e in log.read()] == ["dcy_new"]
+    assert log.count() == 1
+    assert log.count_corrupt() == 1
+    lines = path.read_text(encoding="utf-8").split("\n")
+    assert lines[0] == TORN_AUDIT_LINE
+    assert json.loads(lines[1])["decoy_id"] == "dcy_new"
+    assert lines[-1] == ""  # file ends on the newline boundary
+
+
+def test_append_after_terminated_torn_line_control(tmp_path):
+    """Control: the identical torn seed WITH a trailing newline yields the same
+    event and corrupt count — isolating the missing boundary as the cause."""
+    path = tmp_path / "audit.jsonl"
+    path.write_text(TORN_AUDIT_LINE + "\n", encoding="utf-8")
+    log = AuditLog(path)
+
+    log.append(_event(decoy_id="dcy_new"))
+
+    assert [e.decoy_id for e in log.read()] == ["dcy_new"]
+    assert log.count() == 1
+    assert log.count_corrupt() == 1
+    lines = path.read_text(encoding="utf-8").split("\n")
+    assert lines[0] == TORN_AUDIT_LINE
+    assert json.loads(lines[1])["decoy_id"] == "dcy_new"
+
+
+def test_append_to_empty_or_terminated_trail_adds_no_blank_line(tmp_path):
+    """A normal append to an empty or newline-terminated trail writes no extra
+    blank line: exactly one parseable line per event."""
+    empty_path = tmp_path / "empty.jsonl"
+    empty_log = AuditLog(empty_path)
+    empty_log.append(_event(decoy_id="dcy_1"))
+    assert empty_path.read_text(encoding="utf-8").count("\n") == 1
+
+    path = tmp_path / "audit.jsonl"
+    log = AuditLog(path)
+    log.append(_event(decoy_id="dcy_1"))
+    log.append(_event(decoy_id="dcy_2"))
+    text = path.read_text(encoding="utf-8")
+    assert text.count("\n") == 2
+    assert "\n\n" not in text
+    assert [e.decoy_id for e in log.read()] == ["dcy_1", "dcy_2"]
+    assert log.count_corrupt() == 0
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — lone-surrogate JSON string (fix-audit-lone-surrogate-corrupt)
+# ---------------------------------------------------------------------------
+#
+# json.loads accepts a lone-surrogate escape and returns a str that cannot be
+# encoded to UTF-8; pydantic accepts it, so the event reached _sign's
+# body.encode("utf-8") and crashed report with UnicodeEncodeError while
+# count_corrupt() stayed 0. The parse boundary now rejects it as a corrupt line
+# so both read passes agree.
+
+LONE_SURROGATE_AUDIT_LINE = (
+    '{"decoy_id":"dcy_bad","sensor":"dns",'
+    '"observed_value":"h\\ud800.corp.local","src":"127.0.0.1:5555",'
+    '"ts":"2026-01-01T00:00:00+00:00","verdict":"TRIPPED"}\n'
+)
+
+
+def test_audit_log_lone_surrogate_line_is_corrupt_not_crash(tmp_path):
+    """A pure-ASCII audit line whose observed_value is the JSON escape
+    ``\\ud800`` yields 0 events and is counted corrupt — never an uncaught
+    UnicodeEncodeError."""
+    path = tmp_path / "audit.jsonl"
+    path.write_text(LONE_SURROGATE_AUDIT_LINE, encoding="ascii")
+    log = AuditLog(path)
+
+    assert log.read() == []
+    assert log.count() == 0
+    assert log.count_corrupt() == 1
+    assert [raw for raw in log.iter_corrupt()] == [
+        LONE_SURROGATE_AUDIT_LINE.strip()
+    ]
+
+
+def test_report_cli_lone_surrogate_line_surfaces_evidence_incomplete(tmp_path):
+    """``canaryprobe report`` on a lone-surrogate line exits 0, writes a signed
+    report.md flagged 'Evidence incomplete — 1 corrupt audit line(s) were
+    skipped', and prints no traceback."""
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    cfg.audit_path.write_text(LONE_SURROGATE_AUDIT_LINE, encoding="ascii")
+
+    result = runner.invoke(app, ["report", "--dir", str(tmp_path)])
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 0, out
+    assert "Traceback" not in out
+    markdown = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Evidence incomplete" in markdown
+    assert "1 corrupt audit line(s) were skipped" in markdown
+    assert verify_report(markdown, cfg.signing_key()) is True
+
+
+def test_report_lone_surrogate_control_valid_trip_still_tripped(tmp_path):
+    """Control: a normal valid trip line still yields 1 event, 0 corrupt, a
+    TRIPPED report and a verifying signature."""
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    log = AuditLog(cfg.audit_path)
+    log.append(_event(decoy_id="dcy_good"))
+
+    result = build_report(cfg)
+    assert result.event_count == 1
+    assert result.verdict == "TRIPPED"
+    assert result.corrupt_lines == 0
+    assert verify_report(result.markdown, cfg.signing_key()) is True
+
+

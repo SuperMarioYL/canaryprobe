@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 
 from .alarm import AuditLog, TripEvent
 from .config import DeploymentConfig, lookup_signing_key
-from .decoy import DecoyManifest, load_manifest
+from .decoy import DecoyManifest, DecoysCorruptError, decoys_match_manifest, load_manifest
 
 _SIG_MARKER = "signature: "
 
@@ -52,6 +52,7 @@ class ReportResult(BaseModel):
     window_end: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     manifest_verified: bool | None = None
     manifest_corrupt: bool = False
+    manifest_mismatch: bool = False
     corrupt_lines: int = 0
     signature: str = ""
     markdown: str = ""
@@ -113,8 +114,21 @@ def build_report(
         )
     manifest_verified: bool | None = None
     manifest_corrupt = False
+    manifest_mismatch = False
     if manifest is not None:
         manifest_verified = manifest.verify(key)
+        # The manifest is the signed evidence artifact; decoys.json is the set
+        # the sensors actually arm. A torn pair (new decoys.json beside an old
+        # signed manifest, or an out-of-band edit) must never be attested as
+        # "N (verified)" — surface it as UNVERIFIED / Evidence incomplete. A
+        # corrupt decoys.json takes the same surface instead of crashing report.
+        try:
+            matches = decoys_match_manifest(config, manifest)
+        except DecoysCorruptError:
+            matches = False
+        if not matches:
+            manifest_mismatch = True
+            manifest_verified = False
     else:
         # File exists but load_manifest returned None -> it is corrupt/unparseable,
         # not absent. Surface it so a tampered manifest can't hide as "no manifest".
@@ -128,6 +142,7 @@ def build_report(
         window_end=now,
         manifest_verified=manifest_verified,
         manifest_corrupt=manifest_corrupt,
+        manifest_mismatch=manifest_mismatch,
         corrupt_lines=corrupt_lines,
     )
 
@@ -173,7 +188,12 @@ def _render_body(
         )
     if manifest is not None:
         planted = len(manifest.decoys)
-        verified = "verified" if result.manifest_verified else "UNVERIFIED (tampered or wrong key)"
+        if result.manifest_mismatch:
+            verified = "UNVERIFIED — planted decoys do not match the signed manifest"
+        elif result.manifest_verified:
+            verified = "verified"
+        else:
+            verified = "UNVERIFIED (tampered or wrong key)"
         lines.append(f"| Decoys planted | {planted} ({verified}) |")
     elif result.manifest_corrupt:
         lines.append(
@@ -183,20 +203,26 @@ def _render_body(
     lines.append(f"| TCP sensor bind | `{config.conn_sensor}` |")
     lines.append("")
 
-    if result.corrupt_lines or result.manifest_corrupt:
-        lines.append(
-            "> ⚠ **Evidence incomplete** — "
-            + (
+    if result.corrupt_lines or result.manifest_corrupt or result.manifest_mismatch:
+        reasons: list[str] = []
+        if result.corrupt_lines:
+            reasons.append(
                 f"{result.corrupt_lines} corrupt audit line(s) were skipped "
                 f"(the trip count above may undercount; inspect `{config.audit_path}`)"
-                if result.corrupt_lines else ""
             )
-            + ("; " if result.corrupt_lines and result.manifest_corrupt else "")
-            + (
+        if result.manifest_corrupt:
+            reasons.append(
                 f"the decoy manifest is corrupt/unparseable "
                 f"(inspect `{config.manifest_path}`)"
-                if result.manifest_corrupt else ""
             )
+        if result.manifest_mismatch:
+            reasons.append(
+                "planted decoys do not match the signed manifest "
+                "(inspect `decoys.json`)"
+            )
+        lines.append(
+            "> ⚠ **Evidence incomplete** — "
+            + "; ".join(reasons)
             + ". A CLEAN verdict over an incomplete trail may mask a dropped trip — "
             "do not treat this report as standalone evidence until the trail is repaired."
         )

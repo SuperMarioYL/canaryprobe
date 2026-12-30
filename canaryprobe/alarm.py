@@ -78,12 +78,31 @@ class TripEvent(BaseModel):
 
     @classmethod
     def from_record(cls, data: dict[str, Any]) -> "TripEvent":
+        decoy_id = data["decoy_id"]
+        observed_value = data["observed_value"]
+        src = data.get("src", "unknown")
+        raw_ts = data["ts"]
+        # JSON accepts a lone-surrogate escape (e.g. "\ud800") and returns a
+        # Python str that cannot be encoded to UTF-8. Pydantic accepts it, so
+        # the event used to reach _sign's body.encode("utf-8") and crash report
+        # with a UnicodeEncodeError traceback outside every fail-soft guard.
+        # Validate encodability at the parse boundary so the existing except
+        # tuple in iter_events/iter_corrupt classifies the line as corrupt in
+        # both passes instead.
+        for field_name, value in (
+            ("decoy_id", decoy_id),
+            ("observed_value", observed_value),
+            ("src", src),
+        ):
+            _require_utf8(field_name, value)
+        if isinstance(raw_ts, str):
+            _require_utf8("ts", raw_ts)
         return cls(
-            decoy_id=data["decoy_id"],
+            decoy_id=decoy_id,
             sensor=SensorKind(data["sensor"]),
-            observed_value=data["observed_value"],
-            src=data.get("src", "unknown"),
-            ts=_parse_ts(data["ts"]),
+            observed_value=observed_value,
+            src=src,
+            ts=_parse_ts(raw_ts),
             verdict="TRIPPED",
         )
 
@@ -105,14 +124,16 @@ class TripEvent(BaseModel):
 
 
 class AuditTrailUnreadableError(RuntimeError):
-    """Raised when the audit trail path exists but is not a regular file.
+    """Raised when the audit trail path cannot be read as a regular file.
 
     ``iter_events``/``iter_corrupt`` return early for a path that is not a
     regular file, which is right for an ABSENT trail (a fresh deployment has no
-    events yet) but wrong for a directory, FIFO, device node or broken link: the
-    trail is unreadable, not empty, and reading it as empty lets ``report`` sign
-    a CLEAN verdict over evidence that was never consulted. ``audit_file``
-    pointing at a directory is one trailing slash away.
+    events yet) but wrong for a directory, FIFO, device node or broken link, or
+    for a path whose parent exists but is not a directory: the trail is
+    unreadable, not empty, and reading it as empty lets ``report`` sign a CLEAN
+    verdict over evidence that was never consulted. ``audit_file`` pointing at a
+    directory is one trailing slash away; ``blocker/audit.jsonl`` with
+    ``blocker`` a regular file is the impossible-parent variant.
     """
 
 
@@ -130,10 +151,22 @@ class AuditLog:
 
     def append(self, event: TripEvent) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        line = event.to_jsonl() + "\n"
+        payload = (event.to_jsonl() + "\n").encode("utf-8")
         with self._lock:
-            with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(line)
+            with open(self.path, "a+b") as fh:
+                # A crash or disk-full can leave the last existing line without
+                # a trailing newline. Appending straight onto that torn
+                # fragment would merge the next real trip into one unparseable
+                # physical line — read() would drop it and report could sign
+                # CLEAN over a swallowed trip. Terminate the fragment first so
+                # it stays its own (counted corrupt) line and the new event is
+                # well-formed.
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() > 0:
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        fh.write(b"\n")
+                fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
 
@@ -169,20 +202,35 @@ class AuditLog:
                     continue
 
     def _reject_unreadable_path(self) -> None:
-        """Raise when the trail path exists but is not a regular file.
+        """Raise when the trail path is unreadable rather than merely absent.
 
-        Only a path that does not exist at all means "no trail yet"; anything
-        else that fails ``is_file()`` (directory, FIFO, device node, symlink to
-        one) is an unreadable trail, not an empty one. Reading it as empty would
-        let ``report`` sign CLEAN over evidence it never consulted.
+        Only a path that does not exist in an existing directory means "no
+        trail yet"; anything else that fails ``is_file()`` (directory, FIFO,
+        device node, broken symlink) is an unreadable trail. The same applies
+        when an existing ancestor of the trail path is not a directory (e.g.
+        ``blocker/audit.jsonl`` with ``blocker`` a regular file): the path can
+        never be opened, so it must not read as a fresh empty trail. Reading
+        either as empty would let ``report`` sign CLEAN over evidence it never
+        consulted.
         """
 
-        if self.path.exists():
-            raise AuditTrailUnreadableError(
-                f"audit trail at {self.path} is not a regular file — fix "
-                "audit_file in deployment.yaml; refusing to report zero events "
-                "from an unreadable trail"
-            )
+        if os.path.lexists(self.path):
+            if not self.path.is_file():
+                raise AuditTrailUnreadableError(
+                    f"audit trail at {self.path} is not a regular file — fix "
+                    "audit_file in deployment.yaml; refusing to report zero "
+                    "events from an unreadable trail"
+                )
+            return
+        for ancestor in self.path.parents:
+            if ancestor.exists():
+                if not ancestor.is_dir():
+                    raise AuditTrailUnreadableError(
+                        f"audit trail at {self.path} is unreadable — {ancestor} "
+                        "exists but is not a directory; fix audit_file in "
+                        "deployment.yaml"
+                    )
+                break
 
     def count(self) -> int:
         return sum(1 for _ in self.iter_events())
@@ -278,6 +326,26 @@ def describe_decoy_for_alarm(decoy: Decoy) -> str:
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+
+def _require_utf8(field_name: str, value: Any) -> None:
+    """Reject a string holding a lone surrogate at the audit parse boundary.
+
+    ``json.loads`` accepts lone-surrogate escapes and pydantic keeps the str; it
+    only fails later when the report body is encoded to UTF-8 for HMAC signing,
+    escaping as an uncaught UnicodeEncodeError. Raising ValueError here makes
+    both read passes (iter_events/iter_corrupt) agree on counting the line
+    corrupt.
+    """
+
+    if not isinstance(value, str):
+        return
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{field_name} is not UTF-8 encodable (lone surrogate): {exc}"
+        ) from exc
 
 
 def _parse_ts(value: Any) -> datetime:

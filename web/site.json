@@ -10,7 +10,7 @@
   },
   "meta": {
     "visual_profile": "neon-particle",
-    "content_version": "0.12.0",
+    "content_version": "0.13.0",
     "demo_source": "docs/demo-results.json"
   },
   "hero": {
@@ -23,8 +23,8 @@
       "en": "Turn a decoy touch into a checkable event."
     },
     "sub": {
-      "zh": "在本地种下主机名与假凭证诱饵，用 DNS/TCP 传感器记录触发，并生成可验证的报告；缺少诱饵清单、部署密钥或可读审计记录时，报告拒绝出结论。",
-      "en": "Plant local hostname and fake-credential decoys, record touches with DNS/TCP sensors and produce verifiable reports; when the decoy manifest, deployment key or a readable audit trail is missing, the report refuses a verdict."
+      "zh": "在本地种下主机名与假凭证诱饵，用 DNS/TCP 传感器记录触发，并生成可验证的报告；审计记录不可写时不进入 armed 状态，损坏的配置与证据按明确提示拒绝或标注。",
+      "en": "Plant local hostname and fake-credential decoys, record touches with DNS/TCP sensors and produce verifiable reports; watch refuses to arm when the audit trail is unwritable, and corrupt config or evidence is refused or flagged with a clear message."
     },
     "href": "#quickstart",
     "cta": {
@@ -72,8 +72,8 @@
         "en": "Verify the report"
       },
       "body": {
-        "zh": "用部署密钥检查 HMAC 完整性；密钥缺失时报告拒绝签名，不会另造新密钥。",
-        "en": "Check HMAC integrity with the deployment key; when the key is missing the report refuses to sign instead of minting a new one."
+        "zh": "用部署密钥检查 HMAC 完整性；密钥缺失时报告拒绝签名，不会另造新密钥。诱饵集合与签名清单不一致时，报告标记 UNVERIFIED 和证据不完整，而不是显示已校验数量。",
+        "en": "Check HMAC integrity with the deployment key; when the key is missing the report refuses to sign instead of minting a new one. When the planted decoy set disagrees with the signed manifest, the report flags UNVERIFIED and incomplete evidence instead of a verified count."
       }
     }
   ],
@@ -173,8 +173,8 @@
           "en": "Configuration"
         },
         "body": {
-          "zh": "deployment.yaml 统一管理 `decoy_zone`、`dns_sensor.host/port`、`conn_sensor.host/port`、`decoys_file`、`manifest_file` 与 `audit_file`。未识别的键会被拒绝并指明键名（退出码 2），不会静默回退到默认值。默认本地密钥为权限 0600 的 `.canaryprobe.key`，也可设置 `CANARYPROBE_SIGNING_KEY`。保留私有密钥；报告验证需要它。",
-          "en": "deployment.yaml owns `decoy_zone`, `dns_sensor.host/port`, `conn_sensor.host/port`, `decoys_file`, `manifest_file` and `audit_file`. Unrecognised keys are rejected with a guided error that names them (exit 2) instead of silently falling back to a default. The local key defaults to `.canaryprobe.key` with mode 0600; `CANARYPROBE_SIGNING_KEY` overrides it. Keep the key private; report verification needs it."
+          "zh": "deployment.yaml 统一管理 `decoy_zone`、`dns_sensor.host/port`、`conn_sensor.host/port`、`decoys_file`、`manifest_file` 与 `audit_file`。根键缩进与不缩进写法等价；未识别的键或非块映射的传感器值会被拒绝并指明键名（退出码 2），不会静默回退到默认值。默认本地密钥为权限 0600 的 `.canaryprobe.key`，也可设置 `CANARYPROBE_SIGNING_KEY`。保留私有密钥；报告验证需要它。",
+          "en": "deployment.yaml owns `decoy_zone`, `dns_sensor.host/port`, `conn_sensor.host/port`, `decoys_file`, `manifest_file` and `audit_file`. Root-indented and unindented mappings load the same; unrecognised keys or a non-mapping sensor value are rejected with a guided error naming the key (exit 2) instead of silently falling back to a default. The local key defaults to `.canaryprobe.key` with mode 0600; `CANARYPROBE_SIGNING_KEY` overrides it. Keep the key private; report verification needs it."
         }
       },
       {
@@ -183,8 +183,8 @@
           "en": "Evidence integrity"
         },
         "body": {
-          "zh": "`report` 与 `verify` 读取审计记录和证据文件时降级处理损坏内容：无法解码的行按损坏行计入，并在报告中标注「证据不完整」；损坏的 `report.md` 或密钥文件会给出明确提示并以退出码 2 结束，而不是抛出堆栈。`report` 不会生成部署密钥，也不会在没有诱饵清单或审计记录不可读时给出 CLEAN/TRIPPED 结论——它直接拒绝并说明原因。",
-          "en": "When `report` and `verify` read the audit trail and evidence files they degrade instead of crashing: undecodable lines are counted as corrupt and flagged as incomplete evidence, and a corrupt `report.md` or key file exits with code 2 and a clear message rather than a traceback. `report` never mints the deployment key, and it refuses a CLEAN/TRIPPED verdict when the decoy manifest is absent or the audit trail is not a readable file — it exits 2 and says why."
+          "zh": "`report` 与 `verify` 读取审计记录和证据文件时降级处理损坏内容：无法解码、非法形状或含孤立代理项的行按损坏行计入，并在报告中标注「证据不完整」；损坏的 `report.md` 或密钥文件会给出明确提示并以退出码 2 结束，而不是抛出堆栈。审计记录尾部残缺时，下一条触发会另起一行写入而不是被吞掉。缺少诱饵清单、审计记录不是可读文件或其父路径不是目录、或诱饵集合与签名清单不一致时，报告拒绝给出 `CLEAN`，并说明原因。",
+          "en": "When `report` and `verify` read the audit trail and evidence files they degrade instead of crashing: undecodable, wrong-shape or lone-surrogate lines are counted as corrupt and flagged as incomplete evidence, and a corrupt `report.md` or key file exits with code 2 and a clear message rather than a traceback. A torn final audit line is terminated before the next event is appended so the new trip is not swallowed. The report refuses a `CLEAN` verdict — and says why — when the decoy manifest is absent, the audit trail is not a readable file or sits under a non-directory parent, or the planted decoy set disagrees with the signed manifest."
         }
       }
     ]
@@ -244,8 +244,8 @@
   },
   "limitations": [
     {
-      "zh": "CLEAN 只表示读取的日志中没有触发，不能证明系统没有外联。TRIPPED 也不单独证明恶意或成功外泄。缺少诱饵清单或审计记录不是可读文件时，report 以退出码 2 拒绝出结论，而不是给出 CLEAN。",
-      "en": "CLEAN means no trips were found in the read log; it does not prove absence of egress. TRIPPED alone does not prove malice or successful exfiltration. When the decoy manifest is absent or the audit trail is not a readable file, report exits 2 rather than claiming CLEAN."
+      "zh": "CLEAN 只表示读取的日志中没有触发，不能证明系统没有外联。TRIPPED 也不单独证明恶意或成功外泄。缺少诱饵清单、审计记录不可读或诱饵集合与签名清单不一致时，report 拒绝给出 CLEAN 或以 UNVERIFIED / 证据不完整标注，而不是给出干净的结论。",
+      "en": "CLEAN means no trips were found in the read log; it does not prove absence of egress. TRIPPED alone does not prove malice or successful exfiltration. When the decoy manifest is absent, the audit trail is unreadable, or the planted decoy set disagrees with the signed manifest, report refuses CLEAN or flags UNVERIFIED / incomplete evidence rather than claiming a clean bill."
     },
     {
       "zh": "HMAC 使用共享密钥，属于完整性检查；持有密钥的人可生成报告。日志不是不可修改的存储。",
@@ -253,10 +253,15 @@
     }
   ],
   "footer": {
-    "tag": "0.12.0 · Python 3.12+ · Apache-2.0"
+    "tag": "0.13.0 · Python 3.12+ · Apache-2.0"
   },
-  "content_version": "v0.12.0",
+  "content_version": "v0.13.0",
   "changelog": [
+    {
+      "version": "v0.13.0",
+      "date": "2026-12-31",
+      "note": "fix: an unwritable audit trail now fails closed — watch preflights audit_file before arming and exits 2 without binding a sensor, failed appends are counted separately from persisted events, and a trip whose append failed is no longer reported as recorded. fix: decoys.json and the signed manifest are committed as one all-or-nothing pair (staged, fsynced and replaced together, with rollback on the second replace), and report/watch refuse to attest or arm a decoy set that disagrees with the signed manifest. fix: a torn final audit line without a trailing newline is terminated before the next event is appended, so a post-crash trip is recorded instead of swallowed. fix: deployment.yaml root-indented mappings load identically to the unindented form, and a non-mapping dns_sensor/conn_sensor value is rejected with a guided exit 2 instead of silently defaulting. fix: an audit line whose string carries a lone surrogate is classified corrupt and surfaced as incomplete evidence rather than crashing report with UnicodeEncodeError. fix: the TCP sensor keeps accepting after an accept() OSError and watch fails loudly if a sensor stops unexpectedly. fix: unreadable runtime files (.canaryprobe.key, decoys.json, decoys.manifest.json, report.md) fold into the guided fail-soft instead of printing raw tracebacks, and an unreadable existing signing key is never overwritten by a freshly minted one."
+    },
     {
       "version": "v0.12.0",
       "date": "2026-11-26",

@@ -257,26 +257,51 @@ class DeploymentConfigUnknownKeysError(DeploymentConfigCorruptError):
     """
 
 
+class DeploymentConfigShapeError(DeploymentConfigUnknownKeysError):
+    """Raised when a documented key has a shape the loader cannot honor.
+
+    A present ``dns_sensor``/``conn_sensor`` key whose value is not a block
+    mapping (a scalar, ``null``, a bare ``key:`` with no block, or an inline
+    flow mapping this parser does not support) used to be dropped before
+    validation: the sensor silently kept the default loopback bind and ``init``
+    rewrote deployment.yaml with the defaults. It is a close relative of the
+    unknown-key error — the file is intact and must be fixed, not re-initialised
+    — so it shares the non-recoverable classification that keeps ``init`` from
+    taking its overwrite-the-config fallback.
+    """
+
+
 def _reject_unknown_keys(data: dict[str, Any]) -> None:
-    """Fail closed on keys the documented config schema does not define.
+    """Fail closed on unknown keys and invalid sensor-block shapes.
 
     Top-level keys are checked against the ``DeploymentConfig`` fields, and the
     ``dns_sensor``/``conn_sensor`` blocks against ``SensorBind``'s fields, so
     the known set stays derived from the models instead of a second list. A
     typo is named with its block prefix (``dns_sensor.prot``) so the operator
-    can find the line.
+    can find the line. A sensor key present with a non-mapping value (scalar,
+    null, bare key, or an unsupported inline/flow mapping) is rejected rather
+    than dropped, so the operator's intended bind is never silently replaced by
+    the default.
     """
 
     documented = set(DeploymentConfig.model_fields) - {"base_dir"}
     unknown = [key for key in data if key not in documented]
     for block in ("dns_sensor", "conn_sensor"):
-        provided = data.get(block)
-        if isinstance(provided, dict):
-            unknown += [
-                f"{block}.{key}"
-                for key in provided
-                if key not in SensorBind.model_fields
-            ]
+        if block not in data:
+            continue
+        provided = data[block]
+        if not isinstance(provided, dict) or not provided:
+            raise DeploymentConfigShapeError(
+                f"{block} in deployment.yaml must be a block mapping with "
+                f"`host:`/`port:` lines indented under `{block}:` (got "
+                f"{provided!r}); fix deployment.yaml — the sensor was not "
+                "silently defaulted"
+            )
+        unknown += [
+            f"{block}.{key}"
+            for key in provided
+            if key not in SensorBind.model_fields
+        ]
     if unknown:
         raise DeploymentConfigUnknownKeysError(
             "unknown key(s) in deployment.yaml: "
@@ -333,20 +358,49 @@ def load_or_default(
 _SIGNING_KEY_FILENAME = ".canaryprobe.key"
 
 
+class SigningKeyUnreadableError(OSError):
+    """Raised when an existing signing key file is present but unreadable.
+
+    ``ensure_signing_key`` must never overwrite or mint a replacement for an
+    existing key it cannot read (permission denied, I/O error, undecodable
+    bytes, or an empty/malformed file): doing so would silently rotate the
+    deployment's root of trust and invalidate every already-issued report. It is
+    an ``OSError`` so the CLI's read/write guard renders it as a guided exit 2.
+    """
+
+
 def ensure_signing_key(base_dir: str | os.PathLike[str]) -> str:
     """Return the deployment signing key, minting + persisting one if absent.
 
     The key is a hex secret stored in ``.canaryprobe.key`` with ``0600``
     permissions.  It is deliberately *not* checked into ``decoys.json`` so the
-    manifest can be shared as evidence without leaking the key.
+    manifest can be shared as evidence without leaking the key.  A present key
+    file that cannot be read raises :class:`SigningKeyUnreadableError`; it is
+    never replaced by a freshly minted key.
     """
 
     root = Path(base_dir)
     key_path = root / _SIGNING_KEY_FILENAME
-    if key_path.is_file():
-        existing = key_path.read_text(encoding="utf-8").strip()
+    if os.path.lexists(key_path):
+        if not key_path.is_file():
+            raise SigningKeyUnreadableError(
+                f"signing key at {key_path} is unreadable — not a regular file; "
+                "restore .canaryprobe.key (or remove it to mint a new deployment key)"
+            )
+        try:
+            existing = key_path.read_text(encoding="utf-8").strip()
+        except (UnicodeDecodeError, OSError) as exc:
+            raise SigningKeyUnreadableError(
+                f"signing key at {key_path} is unreadable — restore "
+                ".canaryprobe.key or set CANARYPROBE_SIGNING_KEY; refusing to "
+                f"overwrite it ({exc})"
+            ) from exc
         if existing:
             return existing
+        raise SigningKeyUnreadableError(
+            f"signing key at {key_path} is empty — restore .canaryprobe.key or "
+            "remove it to mint a new deployment key; refusing to overwrite it"
+        )
     import secrets
 
     key = secrets.token_hex(32)
@@ -387,11 +441,12 @@ def lookup_signing_key(base_dir: str | os.PathLike[str]) -> str | None:
     if key_path.is_file():
         try:
             existing = key_path.read_text(encoding="utf-8").strip()
-        except UnicodeDecodeError:
-            # An undecodable key file is not a usable trust anchor. Treat it as
-            # absent (None) so the caller renders its guided "cannot verify"
-            # message instead of dying with a raw decode traceback — and never
-            # mint a replacement here: this lookup must not write.
+        except (UnicodeDecodeError, OSError):
+            # An undecodable or unreadable key file is not a usable trust
+            # anchor. Treat it as absent (None) so the caller renders its
+            # guided "cannot verify" message instead of dying with a raw
+            # decode/permission traceback — and never mint a replacement here:
+            # this lookup must not write.
             existing = ""
         if existing:
             return existing
@@ -441,18 +496,27 @@ def _parse_yaml(text: str) -> dict[str, Any]:
 
     result: dict[str, Any] = {}
     current_parent: str | None = None
+    root_indent: int | None = None
     for raw_line in text.splitlines():
         line = raw_line.rstrip()
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" \t"))
+        if root_indent is None:
+            # A valid YAML block mapping may indent its root keys (e.g. two
+            # spaces). Deriving the root indent from the first content line
+            # makes an indented mapping load identically to the unindented
+            # form; the old indent==0 test parsed it as {} — every key dropped,
+            # from_dict returned defaults, and init rewrote the file, erasing
+            # the operator's zone/binds/paths.
+            root_indent = indent
         stripped = line.strip()
         if ":" not in stripped:
             continue
         key, _, value = stripped.partition(":")
         key = key.strip()
         value = _strip_inline_comment(value.strip())
-        if indent == 0:
+        if indent <= root_indent:
             if value == "":
                 current_parent = key
                 result[key] = {}
@@ -536,6 +600,8 @@ __all__ = [
     "DeploymentConfig",
     "DeploymentConfigCorruptError",
     "DeploymentConfigUnknownKeysError",
+    "DeploymentConfigShapeError",
+    "SigningKeyUnreadableError",
     "load_or_default",
     "ensure_signing_key",
     "lookup_signing_key",
