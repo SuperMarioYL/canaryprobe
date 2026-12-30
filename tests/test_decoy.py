@@ -20,10 +20,12 @@ from canaryprobe.config import (
     load_or_default,
 )
 from canaryprobe.decoy import (
+    DecoysCorruptError,
     Decoy,
     DecoyKind,
     DecoyManifest,
     build_manifest,
+    decoys_match_manifest,
     generate_credential_decoy,
     generate_decoys,
     generate_hostname_decoy,
@@ -338,6 +340,169 @@ def test_load_decoys_missing_file_is_empty(tmp_path):
     cfg = DeploymentConfig.default(tmp_path)
     assert load_decoys(cfg) == []
     assert load_manifest(cfg) is None
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — atomic decoy-pair commit + unreadable-file fail-soft
+# (fix-decoy-pair-atomic-commit, fix-unreadable-runtime-files-guided)
+# ---------------------------------------------------------------------------
+
+
+def test_write_decoys_commits_consistent_pair_over_readonly_manifest(tmp_path):
+    """Both files are staged as sibling temp files and committed with
+    os.replace, so re-initing over a read-only manifest target in a writable
+    directory yields a consistent new pair (no torn 3-vs-2 state)."""
+    import os
+
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local", hostnames=1, credentials=1))
+    os.chmod(cfg.manifest_path, 0o444)
+    try:
+        decoys = generate_decoys("corp.local", hostnames=2, credentials=1)
+        decoys_path, manifest_path = write_decoys(cfg, decoys)
+        assert decoys_path.is_file() and manifest_path.is_file()
+        manifest = load_manifest(cfg)
+        assert manifest is not None
+        assert len(manifest.decoys) == 3
+        assert manifest.verify(cfg.signing_key()) is True
+        planted = load_decoys(cfg)
+        assert {(d.id, d.kind, d.value) for d in planted} == {
+            (d.id, d.kind, d.value) for d in decoys
+        }
+        assert decoys_match_manifest(cfg, manifest) is True
+    finally:
+        os.chmod(cfg.manifest_path, 0o644)
+
+
+def test_write_decoys_rolls_back_first_replace_when_manifest_commit_fails(
+    tmp_path, monkeypatch
+):
+    """A failure replacing the manifest must restore decoys.json to its
+    previous bytes so the old pair stays intact and verifying."""
+    import os as os_module
+
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local", hostnames=1, credentials=1))
+    old_decoys_bytes = cfg.decoys_path.read_bytes()
+    old_manifest_bytes = cfg.manifest_path.read_bytes()
+
+    real_replace = os_module.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError("simulated manifest commit failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("canaryprobe.decoy.os.replace", flaky_replace)
+
+    with pytest.raises(PermissionError):
+        write_decoys(cfg, generate_decoys("corp.local", hostnames=2, credentials=1))
+
+    assert calls["n"] >= 3  # the rollback replace ran
+    assert cfg.decoys_path.read_bytes() == old_decoys_bytes
+    assert cfg.manifest_path.read_bytes() == old_manifest_bytes
+    manifest = load_manifest(cfg)
+    assert manifest is not None
+    assert manifest.verify(cfg.signing_key()) is True
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_write_decoys_failure_on_fresh_deployment_leaves_no_pair(
+    tmp_path, monkeypatch
+):
+    """When the second replace fails on a fresh deployment, the first target
+    is rolled back to absent — neither file is left behind."""
+    import os as os_module
+
+    cfg = DeploymentConfig.default(tmp_path)
+    real_replace = os_module.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError("simulated manifest commit failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("canaryprobe.decoy.os.replace", flaky_replace)
+
+    with pytest.raises(PermissionError):
+        write_decoys(cfg, generate_decoys("corp.local"))
+
+    assert not cfg.decoys_path.exists()
+    assert not cfg.manifest_path.exists()
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_load_decoys_unreadable_file_raises_typed_error(tmp_path):
+    """A present-but-unreadable decoys.json folds into DecoysCorruptError
+    (guided re-init) instead of a raw PermissionError traceback."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("chmod 0o000 does not block root")
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    os.chmod(cfg.decoys_path, 0o000)
+    try:
+        with pytest.raises(DecoysCorruptError):
+            load_decoys(cfg)
+    finally:
+        os.chmod(cfg.decoys_path, 0o644)
+
+
+def test_load_manifest_unreadable_file_returns_none(tmp_path):
+    """A present-but-unreadable manifest fail-softs to None so report/verify
+    render manifest CORRUPT instead of crashing with a traceback."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("chmod 0o000 does not block root")
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    os.chmod(cfg.manifest_path, 0o000)
+    try:
+        assert load_manifest(cfg) is None
+    finally:
+        os.chmod(cfg.manifest_path, 0o644)
+
+
+def test_decoys_match_manifest_detects_set_and_zone_mismatch(tmp_path):
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local", hostnames=1, credentials=1))
+    manifest = load_manifest(cfg)
+    assert manifest is not None
+    assert decoys_match_manifest(cfg, manifest) is True
+
+    # Tamper decoys.json (valid JSON, smaller set) while the manifest stays.
+    data = json.loads(cfg.decoys_path.read_text(encoding="utf-8"))
+    data["decoys"] = data["decoys"][:1]
+    cfg.decoys_path.write_text(json.dumps(data), encoding="utf-8")
+    assert decoys_match_manifest(cfg, manifest) is False
+
+    # Restore the full set; change only the zone -> still a mismatch.
+    write_decoys(cfg, manifest.decoys)
+    assert decoys_match_manifest(cfg, manifest) is True
+    data = json.loads(cfg.decoys_path.read_text(encoding="utf-8"))
+    data["zone"] = "other.local"
+    cfg.decoys_path.write_text(json.dumps(data), encoding="utf-8")
+    assert decoys_match_manifest(cfg, manifest) is False
+
+
+def test_decoys_match_manifest_false_when_decoys_json_absent_or_corrupt(tmp_path):
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    manifest = load_manifest(cfg)
+    assert manifest is not None
+
+    cfg.decoys_path.unlink()
+    assert decoys_match_manifest(cfg, manifest) is False
+
+    cfg.decoys_path.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(DecoysCorruptError):
+        decoys_match_manifest(cfg, manifest)
 
 
 # ---------------------------------------------------------------------------

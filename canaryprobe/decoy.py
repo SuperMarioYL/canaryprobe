@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import string
 from datetime import datetime, timezone
@@ -260,12 +261,48 @@ def build_manifest(decoys: list[Decoy], zone: str, signing_key: str) -> DecoyMan
 # ---------------------------------------------------------------------------
 
 
+def _stage_temp_sibling(target: Path, data: bytes) -> Path:
+    """Write ``data`` to a unique temp file beside ``target`` and fsync it."""
+
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _restore_file(path: Path, previous: bytes | None) -> None:
+    """Restore ``path`` to its pre-commit state (``None`` means it was absent)."""
+
+    if previous is None:
+        path.unlink(missing_ok=True)
+        return
+    tmp = _stage_temp_sibling(path, previous)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_decoys(config: DeploymentConfig, decoys: list[Decoy]) -> tuple[Path, Path]:
-    """Write ``decoys.json`` + the signed manifest; return both paths.
+    """Write ``decoys.json`` + the signed manifest as one atomic pair; return both paths.
 
     ``decoys.json`` is the plain list the sensors load (fast lookups);
     the manifest is the signed evidence artifact.  They are kept as two files
     so the manifest can be handed to an auditor without the runtime file.
+
+    Both targets are staged as sibling temp files, flushed and fsynced, and
+    committed with ``os.replace`` only after both stages succeed.  If the
+    second replace fails, the first target is restored from its previous bytes
+    so a failed init leaves either the old pair or the complete new pair —
+    never a torn pair (new ``decoys.json`` beside an old signed manifest).
     """
 
     signing_key = config.signing_key()
@@ -280,10 +317,42 @@ def write_decoys(config: DeploymentConfig, decoys: list[Decoy]) -> tuple[Path, P
         "zone": config.decoy_zone,
         "decoys": [d.canonical() for d in decoys],
     }
-    decoys_path.write_text(
-        json.dumps(decoys_payload, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    manifest_path.write_text(manifest.to_json(), encoding="utf-8")
+    decoys_text = json.dumps(decoys_payload, indent=2, sort_keys=True)
+
+    # Snapshot the old runtime file before touching either target so a failed
+    # manifest commit can roll the first replace back.
+    previous_decoys = decoys_path.read_bytes() if decoys_path.is_file() else None
+
+    decoys_tmp = _stage_temp_sibling(decoys_path, decoys_text.encode("utf-8"))
+    try:
+        manifest_tmp = _stage_temp_sibling(
+            manifest_path, manifest.to_json().encode("utf-8")
+        )
+    except BaseException:
+        decoys_tmp.unlink(missing_ok=True)
+        raise
+
+    try:
+        os.replace(decoys_tmp, decoys_path)
+    except BaseException:
+        decoys_tmp.unlink(missing_ok=True)
+        manifest_tmp.unlink(missing_ok=True)
+        raise
+
+    try:
+        os.replace(manifest_tmp, manifest_path)
+    except BaseException:
+        manifest_tmp.unlink(missing_ok=True)
+        try:
+            _restore_file(decoys_path, previous_decoys)
+        except OSError:
+            import logging
+
+            logging.getLogger(__name__).error(
+                "failed to roll back %s after a manifest commit failure",
+                decoys_path,
+            )
+        raise
     return decoys_path, manifest_path
 
 
@@ -301,34 +370,35 @@ class DecoysCorruptError(RuntimeError):
     """
 
 
-def load_decoys(config: DeploymentConfig) -> list[Decoy]:
-    """Load the planted decoys for the sensors/report to consult.
+def _load_decoys_document(
+    config: DeploymentConfig,
+) -> tuple[str | None, list[Decoy]]:
+    """Read ``decoys.json`` into ``(zone, decoys)``; absent -> ``(None, [])``.
 
-    A corrupt/tampered ``decoys.json`` (malformed JSON, a decoy missing
-    ``id``/``kind``/``value``, a non-list ``decoys``, a non-dict element, or a
-    non-dict top-level value) raises :class:`DecoysCorruptError` rather than a
-    raw traceback — the sensors never arm on a corrupt file, and the CLI
-    surfaces a guided "re-init" message so a tamper is not mislabelled as a
-    fresh install.  An absent file returns ``[]`` (genuine fresh install).
+    Present-but-corrupt content (including an unreadable file) raises
+    :class:`DecoysCorruptError` — see :func:`load_decoys`.
     """
 
     path = config.decoys_path
     if not path.is_file():
-        return []
+        return None, []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return [Decoy.from_dict(d) for d in data.get("decoys", [])]
+        zone = data.get("zone")
+        decoys = [Decoy.from_dict(d) for d in data.get("decoys", [])]
     except (
         json.JSONDecodeError,
         KeyError,
         ValueError,
         TypeError,
         AttributeError,
+        OSError,
     ) as exc:
         # JSONDecodeError = malformed JSON; KeyError = a decoy dict missing a
-        # required field; ValueError = bad enum kind / bad timestamp; TypeError
-        # = a non-iterable decoys or a non-dict element (1["id"]); AttributeError
-        # = a non-dict top-level value (data.get raises). All are the
+        # required field; ValueError = bad enum kind / bad timestamp;
+        # TypeError/AttributeError = wrong-shape value (non-iterable decoys,
+        # non-dict element, non-dict top-level); OSError = the file is present
+        # but unreadable (permission denied / I/O error). All are the
         # present-but-corrupt state — surface a guided error, don't crash.
         import logging
 
@@ -339,19 +409,57 @@ def load_decoys(config: DeploymentConfig) -> list[Decoy]:
             f"decoys.json corrupt — re-init with `canaryprobe init` "
             f"({path}: {exc.__class__.__name__}: {exc})"
         ) from exc
+    return (zone if isinstance(zone, str) else None), decoys
+
+
+def load_decoys(config: DeploymentConfig) -> list[Decoy]:
+    """Load the planted decoys for the sensors/report to consult.
+
+    A corrupt/tampered ``decoys.json`` (malformed JSON, a decoy missing
+    ``id``/``kind``/``value``, a non-list ``decoys``, a non-dict element, a
+    non-dict top-level value, or an unreadable file) raises
+    :class:`DecoysCorruptError` rather than a raw traceback — the sensors
+    never arm on a corrupt file, and the CLI surfaces a guided "re-init"
+    message so a tamper is not mislabelled as a fresh install.  An absent
+    file returns ``[]`` (genuine fresh install).
+    """
+
+    return _load_decoys_document(config)[1]
+
+
+def decoys_match_manifest(config: DeploymentConfig, manifest: DecoyManifest) -> bool:
+    """Return True iff ``decoys.json`` and the signed ``manifest`` agree.
+
+    The manifest is the signed evidence artifact; ``decoys.json`` is the set
+    the sensors actually arm.  A torn pair (a partial write or an out-of-band
+    edit) must not be reported or armed as a verified planted set, so the zone
+    and the set of ``(id, kind, value)`` triples must both match.  A
+    present-but-corrupt ``decoys.json`` raises :class:`DecoysCorruptError`; an
+    absent one never matches a manifest.
+    """
+
+    zone, decoys = _load_decoys_document(config)
+    if zone is None:
+        return False
+    if zone.strip().strip(".").lower() != manifest.zone.strip().strip(".").lower():
+        return False
+    planted = {(d.id, d.kind.value, d.value) for d in decoys}
+    signed = {(d.id, d.kind.value, d.value) for d in manifest.decoys}
+    return planted == signed
 
 
 def load_manifest(config: DeploymentConfig) -> DecoyManifest | None:
-    """Load the signed manifest, or ``None`` if it is absent OR corrupt.
+    """Load the signed manifest, or ``None`` if it is absent, corrupt OR unreadable.
 
     A corrupt/tampered ``decoys.manifest.json`` (malformed JSON, a ``version``
     the schema rejects, a missing ``zone``/``created_at``/``decoys`` field, a bad
-    enum value) must NOT crash ``canaryprobe report``/``verify`` — a security canary's
-    evidence command should surface the tamper in-band, not die with a traceback
-    (which would be a denial-of-evidence vector). So we fail-soft to ``None`` here
-    and let the report/verify callers — which can see whether the file exists —
-    render "manifest CORRUPT/unverifiable" instead of treating it as "absent".
-    (Mirrors the audit-log read path's fail-soft over corrupt lines.)
+    enum value, or an unreadable file) must NOT crash ``canaryprobe report``/``verify``
+    — a security canary's evidence command should surface the tamper in-band,
+    not die with a traceback (which would be a denial-of-evidence vector). So we
+    fail-soft to ``None`` here and let the report/verify callers — which can see
+    whether the file exists — render "manifest CORRUPT/unverifiable" instead of
+    treating it as "absent". (Mirrors the audit-log read path's fail-soft over
+    corrupt lines.)
     """
 
     path = config.manifest_path
@@ -359,7 +467,14 @@ def load_manifest(config: DeploymentConfig) -> DecoyManifest | None:
         return None
     try:
         return DecoyManifest.from_json(path.read_text(encoding="utf-8"))
-    except (ValidationError, KeyError, ValueError, TypeError, AttributeError) as exc:
+    except (
+        ValidationError,
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OSError,
+    ) as exc:
         # JSONDecodeError is a ValueError subclass, so this covers malformed JSON.
         # TypeError/AttributeError cover a non-dict manifest value (data.get raises
         # AttributeError) and a non-iterable / list-of-non-dict decoys field (the
@@ -367,6 +482,8 @@ def load_manifest(config: DeploymentConfig) -> DecoyManifest | None:
         # manifest CORRUPT instead of crashing is the v0.6.0 fail-soft broadening
         # of the v0.5.0 corrupt-manifest surfacing (a structural wrong-shape value
         # is exactly the attacker-tamper threat model the tally was built for).
+        # OSError covers a present-but-unreadable manifest (permission denied /
+        # I/O error): it must surface as CORRUPT, not a raw traceback.
         import logging
 
         logging.getLogger(__name__).warning(
@@ -481,6 +598,7 @@ __all__ = [
     "build_manifest",
     "write_decoys",
     "load_decoys",
+    "decoys_match_manifest",
     "load_manifest",
     "DecoysCorruptError",
     "injection_instructions",
