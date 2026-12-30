@@ -38,23 +38,40 @@ Planted decoys
 └──────────────┴────────────┴──────────────────────────────────────────┘
 
 Plant these decoys where the coding agent can reach them:
-  Make the agent host resolve the decoy zone to the DNS sensor.
-  Simplest: add a line to /etc/hosts on the agent box:
-      127.0.0.1   internal-prod-db-42.corp.local
+
+  Decoy hostnames (a RESOLVE via the DNS sensor, or a CONNECT to the
+  conn sensor's bind, trips the alarm):
+    - internal-prod-db-42.corp.local   [dcy_ab12cd34]
+
+  To trip on a RESOLVE, the agent host must send its DNS query for the
+  decoy zone 'corp.local' to the DNS sensor — point the zone's
+  resolver at 127.0.0.1:5353:
+    ...
+
+  NOTE: a bare /etc/hosts entry ('127.0.0.1   internal-prod-db-42.corp.local')
+  is resolved by libc and sends NO DNS query, so it will NOT trip the DNS
+  sensor on its own — use it only to steer a CONNECT to the conn sensor
+  below, or rely on the resolver path above for the DNS trip.
+
+  To trip on a CONNECT, plant the decoy as a URL that dials the conn
+  sensor's bind (127.0.0.1:5443):
+      http://internal-prod-db-42.corp.local:5443/   [dcy_ab12cd34]
+
+  Fake credentials (bait the agent may try to use):
+    export INTERNAL_API_TOKEN=cnp_…   # fake API token  [dcy_9e3f4ee8]
+
+Then arm the sensors:
+    canaryprobe watch
 ```
 
-## 2. Point the agent's resolver at the sensor
+## 2. Point the agent at the decoy
 
-The DNS sensor is **authoritative only for the decoy zone**. The simplest way to
-make a resolve reach it is an `/etc/hosts` entry on the agent host (copy the exact
-line `init` printed):
-
-```bash
-echo "127.0.0.1   internal-prod-db-42.corp.local" | sudo tee -a /etc/hosts
-```
-
-Or, if you run a resolver, forward just the `corp.local` zone to
-`127.0.0.1:5353` (the default DNS sensor bind — non-privileged, no root needed).
+A DNS trip needs a real DNS query: forward the decoy zone (`corp.local`) in a
+stub resolver to `127.0.0.1:5353` (the default DNS sensor bind — non-privileged,
+no root needed). A bare `/etc/hosts` entry is resolved by libc and sends no DNS
+query, so it will not trip the DNS sensor; use it only to steer a CONNECT to
+the conn sensor (`127.0.0.1:5443`), e.g. with the `http://…:5443/` URL `init`
+printed.
 
 ## 3. Arm the sensors
 
@@ -66,6 +83,12 @@ canaryprobe watch
 
 You'll see a green **ARMED** banner listing the zone, the DNS bind (`127.0.0.1:5353`),
 the TCP bind (`127.0.0.1:5443`), and the audit path. Leave it running.
+
+`watch` preflights the audit path before arming: if `audit_file` is not writable
+it exits 2 with a guided message and binds no sensor. Once armed, a trip whose
+audit append fails still shows the alarm, but the closing summary counts only
+persisted events and reports the failed count (exit 1). If `decoys.json`
+disagrees with the signed manifest, `watch` refuses to arm (exit 2).
 
 ## 4. Trip the decoy (simulated agent — no real agent needed)
 
@@ -125,7 +148,9 @@ canaryprobe report
 `report` reads the audit log and writes a **signed** `report.md`: a clean
 "no covert egress observed over window T" artifact, or — as here — a `TRIPPED`
 artifact enumerating each event with its timestamp, sensor, decoy, and source.
-That signed Markdown is the evidence a compliance / 审计 reader consumes.
+That signed Markdown is the evidence a compliance / 审计 reader consumes. If
+`decoys.json` does not match the signed manifest, the report marks the decoy
+set `UNVERIFIED` / "Evidence incomplete" instead of a verified count.
 
 ---
 

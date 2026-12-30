@@ -9,9 +9,12 @@ instructions.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
+from typer.testing import CliRunner
 
+from canaryprobe.cli import app
 from canaryprobe.config import (
     DEFAULT_DECOY_ZONE,
     DeploymentConfig,
@@ -548,3 +551,103 @@ def test_injection_instructions_names_resolver_path_and_warns_etc_hosts(tmp_path
     # connect-bait carries the conn sensor's port
     assert f":{cfg.conn_sensor.port}" in text
     assert "http://" in text
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — CLI init leaves previous state untouched on a failed re-init
+# (fix-decoy-pair-atomic-commit, cli.py deferred cfg.save())
+# ---------------------------------------------------------------------------
+
+
+runner = CliRunner()
+
+
+def _init(tmp_path, hostnames: int, credentials: int = 1):
+    return runner.invoke(
+        app,
+        [
+            "init",
+            "--dir",
+            str(tmp_path),
+            "--hostnames",
+            str(hostnames),
+            "--credentials",
+            str(credentials),
+        ],
+    )
+
+
+def test_cli_init_failure_leaves_previous_pair_and_config_byte_identical(tmp_path):
+    """A re-init that cannot commit the decoy pair (read-only deployment dir)
+    exits non-zero with a guided error and no traceback, leaves the previous
+    decoys.json, decoys.manifest.json and deployment.yaml byte-identical, and
+    the old manifest still verifies."""
+    if getattr(os, "geteuid", lambda: 1000)() == 0:
+        pytest.skip("chmod 0555 does not block root")
+
+    assert _init(tmp_path, hostnames=1).exit_code == 0
+    tracked = (
+        "deployment.yaml",
+        "decoys.json",
+        "decoys.manifest.json",
+        ".canaryprobe.key",
+    )
+    before = {name: (tmp_path / name).read_bytes() for name in tracked}
+
+    os.chmod(tmp_path, 0o555)
+    try:
+        second = _init(tmp_path, hostnames=2)
+    finally:
+        os.chmod(tmp_path, 0o755)
+
+    out = (second.stdout or "") + (second.stderr or "")
+    assert second.exit_code == 2
+    assert "Traceback" not in out
+    assert "failed to write the decoy set" in out
+    for name, data in before.items():
+        assert (tmp_path / name).read_bytes() == data
+    cfg = load_or_default(tmp_path)
+    manifest = load_manifest(cfg)
+    assert manifest is not None
+    assert manifest.verify(cfg.signing_key()) is True
+    assert decoys_match_manifest(cfg, manifest) is True
+
+
+def test_cli_init_second_replace_failure_rolls_back_and_leaves_config_untouched(
+    tmp_path, monkeypatch
+):
+    """The reproduced trigger: a failed second os.replace makes init exit 2
+    with a guided error, restores the previous pair and leaves deployment.yaml
+    byte-identical — no torn 3-vs-2 pair is observable."""
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError("simulated manifest commit failure")
+        return real_replace(src, dst)
+
+    # First init runs cleanly so a prior pair + config exist.
+    assert _init(tmp_path, hostnames=1).exit_code == 0
+    tracked = ("deployment.yaml", "decoys.json", "decoys.manifest.json")
+    before = {name: (tmp_path / name).read_bytes() for name in tracked}
+    old_manifest = load_manifest(load_or_default(tmp_path))
+    assert old_manifest is not None
+
+    calls["n"] = 0
+    monkeypatch.setattr("canaryprobe.decoy.os.replace", flaky_replace)
+    second = _init(tmp_path, hostnames=2)
+
+    out = (second.stdout or "") + (second.stderr or "")
+    assert second.exit_code == 2
+    assert "Traceback" not in out
+    assert "failed to write the decoy set" in out
+    for name, data in before.items():
+        assert (tmp_path / name).read_bytes() == data
+    cfg = load_or_default(tmp_path)
+    manifest = load_manifest(cfg)
+    assert manifest is not None
+    assert manifest.verify(cfg.signing_key()) is True
+    assert decoys_match_manifest(cfg, manifest) is True
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]

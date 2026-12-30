@@ -35,6 +35,7 @@ from canaryprobe.config import (
     DEFAULT_CONN_BIND_PORT,
     DeploymentConfig,
     DeploymentConfigCorruptError,
+    DeploymentConfigShapeError,
     DeploymentConfigUnknownKeysError,
     _parse_yaml,
     _strip_inline_comment,
@@ -417,3 +418,151 @@ def test_fully_documented_config_still_loads_and_round_trips(tmp_path):
     cfg.save()
     reloaded = load_or_default(tmp_path)
     assert reloaded.decoy_zone == "acme.internal"
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — root-indented deployment.yaml + non-mapping sensor blocks
+# (fix-config-shape-fail-closed)
+# ---------------------------------------------------------------------------
+
+
+ROOT_INDENTED_VALUES = (
+    "decoy_zone: acme.internal\n"
+    "dns_sensor:\n"
+    "  host: 127.0.0.1\n"
+    "  port: 15353\n"
+    "conn_sensor:\n"
+    "  host: 127.0.0.1\n"
+    "  port: 15443\n"
+    "audit_file: /var/log/canary/audit.jsonl\n"
+)
+
+
+def _indent_root(text: str) -> str:
+    return "\n".join(("  " + line) if line else line for line in text.splitlines()) + "\n"
+
+
+def test_root_indented_deployment_yaml_loads_like_unindented(tmp_path):
+    """A valid YAML block mapping whose root keys are indented two spaces must
+    load identically to the unindented form (it used to parse as ``{}`` and
+    every operator value was erased by the default rewrite)."""
+    (tmp_path / "deployment.yaml").write_text(
+        _indent_root(ROOT_INDENTED_VALUES), encoding="utf-8"
+    )
+    indented = load_or_default(tmp_path)
+    assert indented.decoy_zone == "acme.internal"
+    assert (indented.dns_sensor.host, indented.dns_sensor.port) == (
+        "127.0.0.1",
+        15353,
+    )
+    assert (indented.conn_sensor.host, indented.conn_sensor.port) == (
+        "127.0.0.1",
+        15443,
+    )
+    assert indented.audit_file == "/var/log/canary/audit.jsonl"
+
+    (tmp_path / "deployment.yaml").write_text(ROOT_INDENTED_VALUES, encoding="utf-8")
+    unindented = load_or_default(tmp_path)
+    assert indented.to_yaml() == unindented.to_yaml()
+
+
+def test_init_root_indented_deployment_yaml_preserves_configured_values(tmp_path):
+    import json
+
+    (tmp_path / "deployment.yaml").write_text(
+        _indent_root(ROOT_INDENTED_VALUES), encoding="utf-8"
+    )
+    result = runner.invoke(app, ["init", "--dir", str(tmp_path)])
+    assert result.exit_code == 0
+
+    payload = json.loads((tmp_path / "decoys.json").read_text(encoding="utf-8"))
+    assert payload["zone"] == "acme.internal"
+    for host in (d["value"] for d in payload["decoys"] if d["kind"] == "hostname"):
+        assert host.endswith(".acme.internal")
+
+    reloaded = load_or_default(tmp_path)
+    assert reloaded.decoy_zone == "acme.internal"
+    assert (reloaded.dns_sensor.host, reloaded.dns_sensor.port) == (
+        "127.0.0.1",
+        15353,
+    )
+    assert (reloaded.conn_sensor.host, reloaded.conn_sensor.port) == (
+        "127.0.0.1",
+        15443,
+    )
+    assert reloaded.audit_file == "/var/log/canary/audit.jsonl"
+
+
+NON_MAPPING_SENSOR_VALUES = [
+    ("scalar", "10.0.0.5"),
+    ("null", "null"),
+    ("bare_key", ""),
+    ("flow_map", "{host: 10.0.0.5, port: 15353}"),
+]
+
+
+@pytest.mark.parametrize("block", ["dns_sensor", "conn_sensor"])
+@pytest.mark.parametrize(
+    "value",
+    [v for _, v in NON_MAPPING_SENSOR_VALUES],
+    ids=[i for i, _ in NON_MAPPING_SENSOR_VALUES],
+)
+def test_non_mapping_sensor_block_is_rejected_with_shape_error(tmp_path, block, value):
+    """A documented sensor key with a non-mapping value (scalar, null, bare key
+    or unsupported inline flow mapping) must be rejected with a typed shape
+    error naming the key instead of being silently defaulted."""
+    content = f"{block}:\n" if value == "" else f"{block}: {value}\n"
+    (tmp_path / "deployment.yaml").write_text(content, encoding="utf-8")
+
+    with pytest.raises(DeploymentConfigShapeError) as exc_info:
+        load_or_default(tmp_path)
+    assert block in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["init"], ["watch", "--duration", "0"], ["report"]],
+    ids=["init", "watch", "report"],
+)
+def test_non_mapping_sensor_block_command_refuses_and_leaves_file_untouched(
+    tmp_path, command
+):
+    """Trigger 2: each non-mapping sensor shape makes init/watch/report exit 2
+    with the guided config-shape error naming the key, leaves deployment.yaml
+    byte-identical and never creates or rewrites decoys.json."""
+    path = tmp_path / "deployment.yaml"
+    decoys_before = None
+    if command[0] == "init":
+        original = "dns_sensor: 10.0.0.5\n"
+        path.write_text(original, encoding="utf-8")
+    else:
+        # Initialize a valid deployment, then replace the sensor block in place
+        # so the command has a real decoy set + report target to preserve.
+        init = runner.invoke(app, ["init", "--dir", str(tmp_path)])
+        assert init.exit_code == 0
+        decoys_before = (tmp_path / "decoys.json").read_bytes()
+        text = path.read_text(encoding="utf-8").replace(
+            "dns_sensor:\n  host: 127.0.0.1\n  port: 5353\n",
+            "dns_sensor: 10.0.0.5\n",
+        )
+        assert "dns_sensor: 10.0.0.5" in text
+        path.write_text(text, encoding="utf-8")
+    before = path.read_bytes()
+
+    result = runner.invoke(app, [command[0], "--dir", str(tmp_path), *command[1:]])
+    out = (result.stdout or "") + (result.stderr or "")
+
+    assert result.exit_code == 2
+    assert "dns_sensor" in out
+    assert "sensor block" in out.lower()
+    assert "Traceback" not in out
+    assert path.read_bytes() == before
+    if decoys_before is None:
+        assert not (tmp_path / "decoys.json").exists()
+        assert not (tmp_path / "decoys.manifest.json").exists()
+    else:
+        assert (tmp_path / "decoys.json").read_bytes() == decoys_before
+    if command[0] == "report":
+        assert not (tmp_path / "report.md").exists()
+    if command[0] == "watch":
+        assert "ARMED" not in out

@@ -33,13 +33,16 @@ from .alarm import AuditLog, AuditTrailUnreadableError, TripEvent, render_alarm,
 from .config import (
     DeploymentConfig,
     DeploymentConfigCorruptError,
+    DeploymentConfigShapeError,
     DeploymentConfigUnknownKeysError,
+    SigningKeyUnreadableError,
     load_or_default,
     lookup_signing_key,
 )
 from .decoy import (
     DecoysCorruptError,
     DecoyKind,
+    decoys_match_manifest,
     generate_decoys,
     injection_instructions,
     load_decoys,
@@ -86,11 +89,19 @@ def _render_unknown_config_keys(exc: Exception) -> None:
     A typo is not a corrupt file: the remedy is to correct the key, not to
     re-initialise, so this never tells the operator to run ``init`` (whose
     fallback would rewrite the file from defaults and drop their settings).
+    A ``dns_sensor``/``conn_sensor`` block with a non-mapping value shares the
+    non-recoverable classification but gets a shape-specific headline.
     """
 
-    _err.print(
-        "[red]deployment.yaml has unknown key(s) — fix the spelling.[/red]"
-    )
+    if isinstance(exc, DeploymentConfigShapeError):
+        _err.print(
+            "[red]deployment.yaml has an invalid sensor block — use a "
+            "`host:`/`port:` block mapping.[/red]"
+        )
+    else:
+        _err.print(
+            "[red]deployment.yaml has unknown key(s) — fix the spelling.[/red]"
+        )
     _err.print(f"[dim]{exc}[/dim]")
 
 
@@ -165,11 +176,35 @@ def _do_init(
             )
             _err.print(f"[dim]{exc}[/dim]")
             raise typer.Exit(code=2)
-    # Persist the config so watch/report agree on zone + binds.
-    config_path = cfg.save()
-
+    # Persist the config only AFTER the decoy pair is committed, so a failed
+    # init leaves deployment.yaml byte-identical (a deferred cfg.save() is part
+    # of the all-or-nothing decoy-pair commit).
     decoys = generate_decoys(cfg.decoy_zone, hostnames=hostnames, credentials=credentials)
-    decoys_path, manifest_path = write_decoys(cfg, decoys)
+    try:
+        decoys_path, manifest_path = write_decoys(cfg, decoys)
+    except SigningKeyUnreadableError as exc:
+        _err.print(
+            "[red]signing key is unreadable — restore .canaryprobe.key or set "
+            "CANARYPROBE_SIGNING_KEY.[/red]"
+        )
+        _err.print(f"[dim]{exc}[/dim]")
+        raise typer.Exit(code=2)
+    except OSError as exc:
+        _err.print(
+            "[red]failed to write the decoy set[/red] — check that the "
+            "deployment directory is writable."
+        )
+        _err.print(f"[dim]{exc}[/dim]")
+        raise typer.Exit(code=2)
+    try:
+        config_path = cfg.save()
+    except OSError as exc:
+        _err.print(
+            "[red]failed to write deployment.yaml[/red] — check that the "
+            "deployment directory is writable."
+        )
+        _err.print(f"[dim]{exc}[/dim]")
+        raise typer.Exit(code=2)
 
     table = Table(title="Planted decoys", show_lines=False, expand=False)
     table.add_column("id", style="cyan", no_wrap=True)
@@ -244,6 +279,10 @@ def _handle_trip(
     I/O error to stderr, then still count the trip and render the alarm so the
     operator sees the catch live and the in-memory tally stays correct.  The
     happy path (append succeeds) is unchanged.
+
+    Persisted appends and failed appends are counted separately so ``watch``
+    can report only events actually written to disk and exit non-zero when any
+    append failed instead of claiming every trip was recorded.
     """
 
     try:
@@ -253,8 +292,26 @@ def _handle_trip(
             f"[bold red]AUDIT WRITE FAILED[/bold red] — trip {event.decoy_id} "
             f"NOT recorded to {audit.path}: {exc}"
         )
-    trip_count["n"] += 1
+        trip_count["failed"] = trip_count.get("failed", 0) + 1
+    else:
+        trip_count["persisted"] = trip_count.get("persisted", 0) + 1
+    trip_count["n"] = trip_count.get("n", 0) + 1
     render_alarm(event, console=err_console)
+
+
+def _preflight_audit_trail(path: Path) -> None:
+    """Prove ``path`` is appendable before arming any sensor.
+
+    Creates the parent directory and opens the trail in append mode, closing it
+    without writing bytes, so a pre-existing trail is untouched. Any OSError
+    (read-only directory, directory at the path, impossible parent) propagates
+    so ``watch`` refuses to arm rather than advertising protection it cannot
+    persist evidence for.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8"):
+        pass
 
 
 @app.command()
@@ -284,8 +341,49 @@ def watch(
         )
         raise typer.Exit(code=2)
 
+    # Load decoys.json and the signed manifest together. A torn pair (new
+    # decoys.json beside an old signed manifest, or an out-of-band edit) must
+    # never arm the sensors: the report would then not attest the set actually
+    # monitored. A present-but-corrupt manifest is equally unverifiable.
+    manifest = load_manifest(cfg)
+    if manifest is not None:
+        try:
+            matches = decoys_match_manifest(cfg, manifest)
+        except DecoysCorruptError:
+            matches = False
+        if not matches:
+            _err.print(
+                "[red]planted decoys do not match the signed manifest — re-init "
+                "with [bold]canaryprobe init[/bold].[/red]"
+            )
+            _err.print(
+                "[dim]decoys.json and decoys.manifest.json disagree; refusing "
+                "to arm sensors for a set the signed manifest does not cover.[/dim]"
+            )
+            raise typer.Exit(code=2)
+    elif cfg.manifest_path.is_file():
+        _err.print(
+            "[red]decoys.manifest.json corrupt/unparseable — re-init with "
+            "[bold]canaryprobe init[/bold].[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    # Preflight the audit trail BEFORE any sensor binds or the ARMED banner
+    # prints: a watch that arms but cannot persist a trip would silently drop
+    # every alarm's evidence line. Creating the parent and opening append-only
+    # (without writing bytes) proves the path is writable.
+    try:
+        _preflight_audit_trail(cfg.audit_path)
+    except OSError as exc:
+        _err.print(
+            "[red]audit trail is not writable — fix audit_file in "
+            "deployment.yaml[/red]"
+        )
+        _err.print(f"[dim]{exc}[/dim]")
+        raise typer.Exit(code=2)
+
     audit = AuditLog(cfg.audit_path)
-    trip_count = {"n": 0}
+    trip_count = {"n": 0, "persisted": 0, "failed": 0}
 
     def on_trip(event) -> None:  # noqa: ANN001
         _handle_trip(event, audit, trip_count, _err)
@@ -324,9 +422,19 @@ def watch(
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, _handle_sigint)
     deadline = time.monotonic() + duration if duration is not None else None
+    sensor_died: Optional[str] = None
     try:
         while not stop.is_set():
             if deadline is not None and time.monotonic() >= deadline:
+                break
+            # A sensor that stopped on its own leaves the listening socket open
+            # (or the resolver dead) while trips go unrecorded; detect it and
+            # fail loudly instead of exiting 0 with a CLEAN report.
+            if not dns.is_running():
+                sensor_died = "DNS"
+                break
+            if not conn.is_running():
+                sensor_died = "TCP"
                 break
             time.sleep(0.1)
     finally:
@@ -334,8 +442,31 @@ def watch(
         dns.stop()
         conn.stop()
 
+    persisted = trip_count["persisted"]
+    failed = trip_count["failed"]
+    if sensor_died is not None:
+        _err.print(
+            f"[bold red]sensor stopped unexpectedly[/bold red] — the "
+            f"{sensor_died} sensor died before the watch window ended; "
+            "stopping the other sensor."
+        )
+        _err.print(
+            f"[red]Persisted trip events: {persisted}; failed audit appends: "
+            f"{failed}. Evidence may be incomplete.[/red]"
+        )
+        raise typer.Exit(code=1)
+    if failed:
+        _err.print(
+            f"\n[bold red]Audit write failure — {persisted} trip event(s) "
+            "persisted[/bold red]"
+        )
+        _err.print(
+            f"[red]{failed} trip event(s) not recorded; evidence trail "
+            f"incomplete: {cfg.audit_path}[/red]"
+        )
+        raise typer.Exit(code=1)
     _err.print(
-        f"\n[dim]Sensors stopped. {trip_count['n']} trip event(s) recorded to "
+        f"\n[dim]Sensors stopped. {persisted} trip event(s) recorded to "
         f"{cfg.audit_path}.[/dim]"
     )
 
@@ -424,16 +555,18 @@ def verify(
 
     try:
         markdown = target.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
+    except (UnicodeDecodeError, OSError) as exc:
         # A corrupted copy of report.md (bit-rot / truncated transfer / tamper)
-        # must not crash the audit command with a raw decode traceback — that is
-        # the denial-of-evidence class the read-only-dir hardening closed for the
-        # other failure mode. An unreadable report cannot be verified: guided exit.
-        _err.print(f"[red]report unreadable[/red] — {target} is not valid UTF-8 text ({exc}).")
+        # or one that cannot be read at all (permission denied / I/O error)
+        # must not crash the audit command with a raw decode or OSError
+        # traceback — that is the denial-of-evidence class the read-only-dir
+        # hardening closed for the other failure mode. An unreadable report
+        # cannot be verified: guided exit.
+        _err.print(f"[red]report unreadable[/red] — {target} could not be read ({exc}).")
         _err.print(
-            "The file may be corrupt or truncated. Re-generate it with "
-            "[bold]canaryprobe report[/bold], or verify another copy with "
-            "[bold]--report[/bold]."
+            "The file may be corrupt, truncated or permission-blocked. "
+            "Re-generate it with [bold]canaryprobe report[/bold], or verify "
+            "another copy with [bold]--report[/bold]."
         )
         raise typer.Exit(code=2)
     # The audit command must never CREATE trust anchors: look up the existing
@@ -445,9 +578,9 @@ def verify(
     key = lookup_signing_key(cfg.base_dir)
     if key is None:
         _err.print(
-            "[red]signing key not found — cannot verify.[/red] Restore "
-            "[bold].canaryprobe.key[/bold] in the deployment directory or set "
-            "[bold]CANARYPROBE_SIGNING_KEY[/bold]."
+            "[red]signing key not found or unreadable — cannot verify.[/red] "
+            "Restore [bold].canaryprobe.key[/bold] in the deployment directory "
+            "or set [bold]CANARYPROBE_SIGNING_KEY[/bold]."
         )
         raise typer.Exit(code=2)
     report_ok = verify_report(markdown, key)

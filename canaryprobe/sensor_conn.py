@@ -16,7 +16,9 @@ connection through the shared callback.
 from __future__ import annotations
 
 import socket
+import sys
 import threading
+import time
 from typing import Callable
 
 from .alarm import SensorKind, TripEvent
@@ -31,6 +33,9 @@ _PEEK_BYTES = 2048
 #: Short read timeout — the agent either sends immediately or we record the
 #: bare connect.  We must not block the accept loop on a silent client.
 _READ_TIMEOUT = 0.5
+#: Backoff after an accept() OSError (e.g. EMFILE) so the loop does not busy
+#: spin while the condition is still present.
+_ACCEPT_BACKOFF = 0.05
 
 
 class ConnSensor:
@@ -90,8 +95,20 @@ class ConnSensor:
                 conn, addr = self._sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                if self._stop.is_set():
+                    break
+                # A transient accept() failure (EMFILE, ECONNABORTED, ...) must
+                # not exit the accept thread: the listening socket stays open,
+                # so later connects would complete into the kernel backlog with
+                # no _handle/on_trip/audit line — a silent never-fire. Warn,
+                # back off briefly, and keep accepting.
+                print(
+                    f"[canaryprobe] TCP sensor accept failed: {exc} — retrying",
+                    file=sys.stderr,
+                )
+                time.sleep(_ACCEPT_BACKOFF)
+                continue
             try:
                 self._handle(conn, addr)
             finally:

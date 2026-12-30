@@ -7,6 +7,10 @@ both report states (clean + TRIPPED) with signature verification.
 from __future__ import annotations
 
 import json
+import os
+import socket
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -14,7 +18,12 @@ from typer.testing import CliRunner
 
 from canaryprobe.alarm import AuditLog, AuditTrailUnreadableError, SensorKind, TripEvent
 from canaryprobe.cli import app
-from canaryprobe.config import DeploymentConfig, ensure_signing_key, load_or_default
+from canaryprobe.config import (
+    DeploymentConfig,
+    SensorBind,
+    ensure_signing_key,
+    load_or_default,
+)
 from canaryprobe.decoy import generate_decoys, load_manifest, write_decoys
 from canaryprobe.report import (
     ReportPreconditionError,
@@ -24,6 +33,30 @@ from canaryprobe.report import (
 )
 
 runner = CliRunner()
+
+_run_as_root = getattr(os, "geteuid", lambda: 1000)() == 0
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _connect_once(port: int) -> None:
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return
+        except OSError:
+            time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -453,3 +486,190 @@ def test_absent_audit_trail_still_reads_clean(tmp_path):
     result = build_report(cfg)
     assert result.verdict == "CLEAN"
     assert result.event_count == 0
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — watch audit-trail fail-closed (fix-watch-audit-trail-fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def test_handle_trip_counts_persisted_and_failed_appends_separately(tmp_path):
+    """``_handle_trip`` must count persisted appends and failed appends apart so
+    the watch summary reports only events actually written and exits non-zero
+    when any append failed — never claiming a dropped trip was recorded."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from canaryprobe.cli import _handle_trip
+
+    class _FailingAudit:
+        def __init__(self, path):
+            self.path = path
+
+        def append(self, event):
+            raise OSError("disk full — simulated audit.append I/O failure")
+
+    ok = AuditLog(tmp_path / "ok.jsonl")
+    counts = {"n": 0, "persisted": 0, "failed": 0}
+    buf = StringIO()
+    err = Console(file=buf, color_system=None, width=200)
+    event = _event(decoy_id="dcy_x")
+
+    _handle_trip(event, ok, counts, err)
+    assert counts == {"n": 1, "persisted": 1, "failed": 0}
+
+    _handle_trip(event, _FailingAudit(tmp_path / "audit.jsonl"), counts, err)
+    assert counts == {"n": 2, "persisted": 1, "failed": 1}
+    assert "AUDIT WRITE FAILED" in buf.getvalue()
+
+
+def test_watch_preflight_refuses_unwritable_audit_trail(tmp_path):
+    """Trigger A: an audit trail whose parent is read-only must refuse to arm
+    (exit 2, guided message, no sensor bound, no audit file created) instead of
+    arming and silently dropping every trip."""
+    if _run_as_root:
+        pytest.skip("chmod 0555 does not block root")
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    cfg.audit_file = "ro/audit.jsonl"
+    cfg.save()
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    os.chmod(ro, 0o555)
+    try:
+        result = runner.invoke(
+            app, ["watch", "--dir", str(tmp_path), "--duration", "2"]
+        )
+        out = (result.stdout or "") + (result.stderr or "")
+        assert result.exit_code == 2
+        assert "audit trail is not writable" in out
+        assert "fix audit_file in deployment.yaml" in out
+        assert "ARMED" not in out
+        assert not (ro / "audit.jsonl").exists()
+    finally:
+        os.chmod(ro, 0o755)
+
+
+def test_watch_failed_append_counts_failed_and_exits_1(tmp_path, monkeypatch):
+    """Trigger B: after arming, a trip whose audit append raises OSError still
+    renders the alarm and the AUDIT WRITE FAILED warning, but the closing
+    summary reports the persisted/failed split and watch exits 1 instead of
+    printing the success summary."""
+    cfg = DeploymentConfig.default(tmp_path)
+    cfg.dns_sensor = SensorBind(host="127.0.0.1", port=_free_udp_port())
+    cfg.conn_sensor = SensorBind(host="127.0.0.1", port=_free_tcp_port())
+    cfg.save()
+    write_decoys(cfg, generate_decoys("corp.local", hostnames=1, credentials=0))
+
+    def fail_append(self, event):
+        raise OSError("disk full — simulated audit.append I/O failure")
+
+    monkeypatch.setattr(AuditLog, "append", fail_append)
+
+    worker = threading.Thread(
+        target=_connect_once, args=(cfg.conn_sensor.port,), daemon=True
+    )
+    worker.start()
+    result = runner.invoke(
+        app, ["watch", "--dir", str(tmp_path), "--duration", "1"]
+    )
+    worker.join(timeout=2)
+    out = (result.stdout or "") + (result.stderr or "")
+
+    assert result.exit_code == 1
+    assert "AUDIT WRITE FAILED" in out
+    assert "TRIPPED" in out
+    assert "0 trip event(s) persisted" in out
+    assert "1 trip event(s) not recorded" in out
+    assert "Sensors stopped." not in out
+    assert AuditLog(cfg.audit_path).read() == []
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — decoy/manifest mismatch (fix-decoy-pair-atomic-commit)
+# ---------------------------------------------------------------------------
+
+
+def _write_torn_pair(cfg) -> None:
+    """Sign a 2-decoy manifest, then replace decoys.json with a 3-decoy set."""
+
+    write_decoys(cfg, generate_decoys("corp.local", hostnames=1, credentials=1))
+    three = generate_decoys("corp.local", hostnames=2, credentials=1)
+    payload = {"zone": "corp.local", "decoys": [d.canonical() for d in three]}
+    cfg.decoys_path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_watch_refuses_to_arm_on_mismatched_decoy_pair(tmp_path):
+    cfg = DeploymentConfig.default(tmp_path)
+    _write_torn_pair(cfg)
+
+    result = runner.invoke(
+        app, ["watch", "--dir", str(tmp_path), "--duration", "0"]
+    )
+    out = (result.stdout or "") + (result.stderr or "")
+
+    assert result.exit_code == 2
+    assert "do not match the signed manifest" in out
+    assert "re-init" in out.lower()
+    assert "ARMED" not in out
+
+
+def test_report_torn_decoy_pair_is_unverified_and_evidence_incomplete(tmp_path):
+    cfg = DeploymentConfig.default(tmp_path)
+    _write_torn_pair(cfg)
+
+    result = build_report(cfg)
+
+    assert result.manifest_mismatch is True
+    assert result.manifest_verified is False
+    assert "UNVERIFIED" in result.markdown
+    assert "Evidence incomplete" in result.markdown
+    assert "2 (verified)" not in result.markdown
+    assert verify_report(result.markdown, cfg.signing_key()) is True
+
+
+def test_report_corrupt_decoys_json_renders_unverified_not_crash(tmp_path):
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    cfg.decoys_path.write_text("{not valid json", encoding="utf-8")
+
+    result = build_report(cfg)
+
+    assert result.manifest_mismatch is True
+    assert "UNVERIFIED" in result.markdown
+    assert "Evidence incomplete" in result.markdown
+    assert verify_report(result.markdown, cfg.signing_key()) is True
+
+
+def test_report_consistent_decoy_pair_still_marks_verified(tmp_path):
+    """Control: a consistent pair still reports 'N (verified)'."""
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local", hostnames=1, credentials=1))
+
+    result = build_report(cfg)
+
+    assert result.manifest_verified is True
+    assert result.manifest_mismatch is False
+    assert "2 (verified)" in result.markdown
+
+
+def test_report_refuses_clean_when_audit_parent_is_a_regular_file(tmp_path):
+    """Trigger C: audit_file 'blocker/audit.jsonl' with 'blocker' a regular file
+    can never be opened or read; report must exit 2 with the guided
+    audit-trail-unreadable message, write no report.md and never print CLEAN."""
+    cfg = DeploymentConfig.default(tmp_path)
+    write_decoys(cfg, generate_decoys("corp.local"))
+    (tmp_path / "blocker").write_text("not a directory", encoding="utf-8")
+    cfg.audit_file = "blocker/audit.jsonl"
+    cfg.save()
+
+    with pytest.raises(AuditTrailUnreadableError):
+        build_report(load_or_default(tmp_path))
+
+    result = runner.invoke(app, ["report", "--dir", str(tmp_path)])
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 2
+    assert "audit trail" in out.lower()
+    assert "CLEAN" not in out
+    assert not (tmp_path / "report.md").exists()

@@ -9,7 +9,7 @@
 
 **在本地种下主机名与假凭证诱饵，用 DNS/TCP 传感器记录触发，并生成可验证的报告。**
 
-`v0.12.0` · `Python 3.12+` · [Apache-2.0](LICENSE)
+`v0.13.0` · `Python 3.12+` · [Apache-2.0](LICENSE)
 
 [Website](https://canaryprobe.lei6393.com) · [Demo record](docs/demo-results.json)
 
@@ -102,7 +102,7 @@ Reply: [127.0.0.1:63137] (udp) / 'ci-runner-07-91.corp.local.' (A) / RRs: A
 
 ## 配置
 
-deployment.yaml 统一管理 `decoy_zone`、`dns_sensor.host/port`、`conn_sensor.host/port`、`decoys_file`、`manifest_file` 与 `audit_file`。默认本地密钥为权限 0600 的 `.canaryprobe.key`，也可设置 `CANARYPROBE_SIGNING_KEY`。保留私有密钥；报告验证需要它。未识别的键会被拒绝并指明键名（退出码 2），不会静默回退到默认值。
+deployment.yaml 统一管理 `decoy_zone`、`dns_sensor.host/port`、`conn_sensor.host/port`、`decoys_file`、`manifest_file` 与 `audit_file`。默认本地密钥为权限 0600 的 `.canaryprobe.key`，也可设置 `CANARYPROBE_SIGNING_KEY`。保留私有密钥；报告验证需要它。未识别的键会被拒绝并指明键名（退出码 2），不会静默回退到默认值；根级缩进的映射与普通写法行为一致，`dns_sensor`/`conn_sensor` 的非映射值（标量、`null`、空块或内联映射）同样被拒绝。密钥、清单、诱饵或报告文件不可读时，命令给出明确提示并退出，不会抛出 traceback。
 
 ## 路线图与范围
 
@@ -110,6 +110,7 @@ deployment.yaml 统一管理 `decoy_zone`、`dns_sensor.host/port`、`conn_senso
 
 - CLEAN 只表示读取的日志中没有触发，不能证明系统没有外联。TRIPPED 也不单独证明恶意或成功外泄。没有诱饵清单、或审计记录不是可读文件时，report 不出结论，而是以退出码 2 拒绝。
 - HMAC 使用共享密钥，属于完整性检查；持有密钥的人可生成报告。只有 init 会生成部署密钥，report 不会另造密钥。日志不是不可修改的存储。
+- watch 在绑定传感器前检查审计记录是否可写；不可写时以退出码 2 拒绝进入 armed 状态。触发写入失败时仍显示告警，但汇总只统计真正写入的事件并列出失败数量（退出码 1）；传感器意外停止也会报错退出。诱饵集合与签名清单不一致时 watch 拒绝启动；report 将其标注为 UNVERIFIED 并提示证据不完整。审计记录末尾残留半行时会先补齐换行，避免下一次触发被并进损坏行；无法编码为 UTF-8 的行按损坏行计数并在报告中提示证据不完整。
 
 ![Terminal recording](assets/demo.gif) · [Recording script](docs/demo.tape)
 

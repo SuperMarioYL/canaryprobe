@@ -7,6 +7,119 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
+A fixes-only iteration, amended against v0.12.0 (amend-canaryprobe-v0.13.0).
+A bug-hunt read of the shipped v0.12.0 source — every candidate reproduced
+against the installed CLI — found eight ways the tool could silently drop a
+trip, attest a decoy set it does not monitor, or crash on a valid/invalid
+config or unreadable runtime file. No open issues demanded feature work (0
+issues ever filed).
+
+### Fixed
+
+- **`watch` fails closed when the audit trail cannot be written** — `watch`
+  never preflighted `cfg.audit_path`; a read-only parent or a directory at the
+  path still printed the ARMED banner, bound the sensors, and printed
+  "1 trip event(s) recorded" while nothing landed on disk, and `report` then
+  treated the impossible path (`blocker/audit.jsonl` with `blocker` a regular
+  file) as a fresh empty trail and signed CLEAN. `watch` now resolves the audit
+  path, creates its parent and opens it in append mode (closing without writing
+  bytes) before any sensor binds; on OSError it exits 2 with "audit trail is
+  not writable — fix audit_file in deployment.yaml" and arms no sensor. The
+  audit readers also treat a path whose existing ancestor is not a directory as
+  `AuditTrailUnreadableError`, while an absent trail in an existing directory
+  stays a legitimate fresh-deployment CLEAN. (at canaryprobe/cli.py,
+  canaryprobe/alarm.py)
+
+- **A failed audit append is counted as failed, not reported as recorded** —
+  `_handle_trip` incremented `trip_count` even when `AuditLog.append` raised
+  OSError, so the closing summary claimed the trip was recorded although
+  nothing was written. Persisted and failed appends are now counted separately:
+  the alarm and the "AUDIT WRITE FAILED" warning still render (v0.3.0), but
+  the summary reports only persisted events plus the failed count and `watch`
+  exits 1 instead of printing the success summary. (at canaryprobe/cli.py)
+
+- **`decoys.json` and the signed manifest commit as one all-or-nothing pair** —
+  `write_decoys` overwrote `decoys.json` in place before writing the manifest,
+  so a failed manifest write left a 3-decoy `decoys.json` beside a 2-decoy
+  signed manifest; `report` printed "Decoys planted 2 (verified)" while `watch`
+  armed 3. Both files are now staged as fsynced sibling temp files and committed
+  with `os.replace`, with rollback of `decoys.json` to its previous bytes if the
+  second replace fails. `init` defers `cfg.save()` until the pair is committed
+  and renders OSError/SigningKeyUnreadableError as a guided exit 2 (no
+  traceback), so a failed re-init leaves the previous pair and `deployment.yaml`
+  byte-identical. `report` and `watch` load both files together: when the zone
+  or `(id, kind, value)` set disagrees with the manifest (or `decoys.json` is
+  corrupt), `report` renders UNVERIFIED + "Evidence incomplete" and never
+  "N (verified)", while `watch` refuses to arm (exit 2, guided re-init). (at
+  canaryprobe/decoy.py, canaryprobe/cli.py, canaryprobe/report.py)
+
+- **A torn final audit line is terminated before the next trip is appended** —
+  `AuditLog.append` opened in append mode without checking that the existing
+  file ended on a newline, so a crash/disk-full fragment without one merged the
+  next real TRIPPED line into the corrupt fragment: `read()` returned 0 events
+  and `count_corrupt()` 1, losing the new trip. `append` now writes one newline
+  when the existing file is non-empty and its last byte is not a newline, then
+  appends the event and fsyncs as before. (at canaryprobe/alarm.py)
+
+- **Root-indented `deployment.yaml` loads; non-mapping sensor blocks are
+  rejected** — `_parse_yaml` treated only indent 0 as top-level, so a valid
+  two-space-indented block mapping parsed as `{}` and `init` rewrote the file
+  with defaults, erasing the operator's zone/binds/paths. The root indent is
+  now derived from the first content line. A `dns_sensor`/`conn_sensor` key
+  whose value is not a block mapping (scalar, `null`, bare key or unsupported
+  flow mapping) raises a typed config-shape error naming the key; `init` refuses
+  it (exit 2) instead of taking its overwrite fallback, leaving
+  `deployment.yaml` untouched. (at canaryprobe/config.py, canaryprobe/cli.py)
+
+- **A lone-surrogate audit line is classified corrupt instead of crashing
+  `report`** — `json.loads` accepts `"\ud800"`, pydantic accepts it, and
+  `_sign` then raised UnicodeEncodeError outside every CLI guard while
+  `count_corrupt()` stayed 0. `TripEvent.from_record` now validates UTF-8
+  encodability of `decoy_id`, `observed_value`, `src` and `ts` at the parse
+  boundary, so both read passes agree on counting the line corrupt and the
+  report surfaces "Evidence incomplete". (at canaryprobe/alarm.py)
+
+- **The TCP sensor keeps accepting after an `accept()` OSError; `watch` fails
+  loudly if a sensor dies** — any non-timeout OSError broke `ConnSensor._serve`,
+  leaving the listening socket open so later connects completed into the kernel
+  backlog with no trip, and `watch` never checked sensor liveness, exiting 0
+  with "0 trip event(s) recorded" and a CLEAN report. `_serve` now breaks only
+  when stopping, otherwise warns on stderr, backs off briefly and continues
+  accepting; `watch` checks `is_running()` each tick and exits 1 with a loud
+  "sensor stopped unexpectedly" error if a sensor died. (at
+  canaryprobe/sensor_conn.py, canaryprobe/cli.py)
+
+- **Unreadable runtime files fold into the guided fail-soft** — `lookup_signing_key`
+  caught only UnicodeDecodeError (so chmod-000 `.canaryprobe.key` raised
+  PermissionError), `load_manifest`/`load_decoys` except tuples omitted OSError,
+  `cli.verify` had no OSError handler around its report read and
+  `ensure_signing_key` had no OSError guard. Permission/OSError at each read
+  boundary now yields the guided exits (`verify`/`report` signing-key and
+  report.md messages, manifest CORRUPT, `decoys.json corrupt — re-init` for
+  `watch`, guided unreadable-key exit for `init`, and no overwrite/mint of an
+  existing unreadable key). (at canaryprobe/config.py, canaryprobe/decoy.py,
+  canaryprobe/cli.py)
+
+- **Version surfaces bumped in lockstep to 0.13.0** — `VERSION`, `pyproject.toml`,
+  `canaryprobe.__version__`, `web/site.json` (`content_version` and
+  `meta.content_version`), both READMEs and this changelog move together.
+  (at VERSION, pyproject.toml, canaryprobe/__init__.py, web/site.json, README.md,
+  README.en.md, CHANGELOG.md)
+
+### Quality
+
+- Regression tests added across `tests/test_alarm_report.py`,
+  `tests/test_sensor_conn.py`, `tests/test_config_failsoft.py`,
+  `tests/test_signing_key_failsoft.py`, `tests/test_decoy.py` and
+  `tests/test_corrupt_input_failsoft.py`, pinning the watch preflight refusal,
+  failed-append accounting, decoy-pair mismatch in report and watch, atomic
+  commit/rollback and failed re-init, torn-tail append, lone-surrogate
+  classification, root-indented/non-mapping config handling, accept-OSError and
+  EMFILE recovery, watch liveness failure, and the unreadable runtime-file
+  guards, with controls for the clean paths.
+
 ## [0.12.0] - 2026-11-26
 
 A fixes-only iteration, amended against v0.9.0 (amend-canaryprobe-v0.12.0) and

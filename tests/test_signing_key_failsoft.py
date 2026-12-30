@@ -194,3 +194,142 @@ def test_report_uses_existing_key_not_a_fresh_one(tmp_path):
     assert key_file.read_text(encoding="utf-8").strip() == before
     markdown = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert verify_report(markdown, before) is True
+
+
+# ---------------------------------------------------------------------------
+# v0.13.0 — unreadable runtime files fold into guided fail-soft
+# (fix-unreadable-runtime-files-guided)
+# ---------------------------------------------------------------------------
+
+
+def test_init_unreadable_signing_key_exits_guided_and_keeps_key(tmp_path):
+    """Trigger (d): a chmod-000 existing .canaryprobe.key during init exits 2
+    with a guided unreadable-key message, no traceback, and the key file left
+    byte-identical (no replacement minted)."""
+    if _run_as_root:
+        pytest.skip("chmod 0o000 does not block root")
+    _deploy(tmp_path)
+    key_file = tmp_path / ".canaryprobe.key"
+    config_file = tmp_path / "deployment.yaml"
+    key_before = key_file.read_bytes()
+    config_before = config_file.read_bytes()
+
+    os.chmod(key_file, 0o000)
+    try:
+        result = runner.invoke(
+            app, ["init", "--dir", str(tmp_path), "--hostnames", "2"]
+        )
+    finally:
+        os.chmod(key_file, 0o600)
+
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 2
+    assert "signing key" in out.lower()
+    assert "unreadable" in out.lower()
+    assert "Traceback" not in out
+    assert key_file.read_bytes() == key_before
+    assert config_file.read_bytes() == config_before
+
+
+def test_verify_unreadable_report_md_exits_guided_not_traceback(tmp_path):
+    if _run_as_root:
+        pytest.skip("chmod 0o000 does not block root")
+    _deploy(tmp_path)
+    assert runner.invoke(app, ["report", "--dir", str(tmp_path)]).exit_code == 0
+    report_md = tmp_path / "report.md"
+
+    os.chmod(report_md, 0o000)
+    try:
+        result = runner.invoke(app, ["verify", "--dir", str(tmp_path)])
+    finally:
+        os.chmod(report_md, 0o644)
+
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 2
+    assert "report unreadable" in out.lower()
+    assert "Traceback" not in out
+
+
+def test_verify_unreadable_signing_key_exits_guided_not_traceback(tmp_path):
+    if _run_as_root:
+        pytest.skip("chmod 0o000 does not block root")
+    _deploy(tmp_path)
+    assert runner.invoke(app, ["report", "--dir", str(tmp_path)]).exit_code == 0
+    key_file = tmp_path / ".canaryprobe.key"
+    key_before = key_file.read_bytes()
+
+    os.chmod(key_file, 0o000)
+    try:
+        result = runner.invoke(app, ["verify", "--dir", str(tmp_path)])
+    finally:
+        os.chmod(key_file, 0o600)
+
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 2
+    assert "signing key" in out.lower()
+    assert "unreadable" in out.lower()
+    assert "Traceback" not in out
+    assert key_file.read_bytes() == key_before
+
+
+def test_verify_unreadable_manifest_exits_guided_corrupt_not_traceback(tmp_path):
+    if _run_as_root:
+        pytest.skip("chmod 0o000 does not block root")
+    _deploy(tmp_path)
+    assert runner.invoke(app, ["report", "--dir", str(tmp_path)]).exit_code == 0
+    manifest = tmp_path / "decoys.manifest.json"
+
+    os.chmod(manifest, 0o000)
+    try:
+        result = runner.invoke(app, ["verify", "--dir", str(tmp_path)])
+    finally:
+        os.chmod(manifest, 0o644)
+
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 1
+    assert "CORRUPT" in out
+    assert "Traceback" not in out
+
+
+def test_report_unreadable_manifest_renders_corrupt_not_traceback(tmp_path):
+    if _run_as_root:
+        pytest.skip("chmod 0o000 does not block root")
+    _deploy(tmp_path)
+    manifest = tmp_path / "decoys.manifest.json"
+
+    os.chmod(manifest, 0o000)
+    try:
+        result = runner.invoke(app, ["report", "--dir", str(tmp_path)])
+    finally:
+        os.chmod(manifest, 0o644)
+
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 0
+    assert "Traceback" not in out
+    markdown = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "manifest CORRUPT" in markdown
+    assert "Evidence incomplete" in markdown
+
+
+def test_watch_unreadable_decoys_json_exits_guided_not_traceback(tmp_path):
+    """Trigger (c): a chmod-000 decoys.json makes watch exit 2 with the guided
+    decoys.json corrupt re-init message, no traceback, sensors never arm."""
+    if _run_as_root:
+        pytest.skip("chmod 0o000 does not block root")
+    _deploy(tmp_path)
+    decoys_file = tmp_path / "decoys.json"
+
+    os.chmod(decoys_file, 0o000)
+    try:
+        result = runner.invoke(
+            app, ["watch", "--dir", str(tmp_path), "--duration", "0"]
+        )
+    finally:
+        os.chmod(decoys_file, 0o644)
+
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 2
+    assert "decoys.json corrupt" in out
+    assert "re-init" in out.lower()
+    assert "Traceback" not in out
+    assert "ARMED" not in out
